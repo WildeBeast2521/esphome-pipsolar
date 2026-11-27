@@ -38,60 +38,45 @@ void Pipsolar::loop() {
     }
   }
   if (this->state_ == STATE_COMMAND_COMPLETE) {
+    // CRC is validated before examining variable-length replies. Normal
+    // write commands retain the same ^1 / ^0 acknowledgement behavior.
+    const std::string queued = this->command_queue_[this->command_queue_position_];
+    const size_t frame_len = this->read_pos_ >= 3 ? this->read_pos_ - 3 : 0;
 
-    // PI18 / INFINI VII command response:
-    // Success = ^1 + CRC + CR
-    // Failure = ^0 + CRC + CR
-
-    if (this->check_incoming_length_(2)) {
-
-      ESP_LOGD(TAG, "response length for command OK");
-
-      if (this->check_incoming_crc_()) {
-
-        if (this->read_buffer_[0] == '^' &&
-            this->read_buffer_[1] == '1') {
-
-          ESP_LOGD(TAG, "command successful");
-
-        } else if (this->read_buffer_[0] == '^' &&
-                   this->read_buffer_[1] == '0') {
-
-          ESP_LOGD(TAG, "command rejected by inverter");
-
-        } else {
-
-          ESP_LOGD(TAG, "unknown command response");
-
-        }
-
+    if (this->read_pos_ < 5) {
+      ESP_LOGW(TAG, "VII queued command short reply: %s", queued.c_str());
+    } else if (!this->check_incoming_crc_()) {
+      ESP_LOGW(TAG, "VII queued command CRC error: %s", queued.c_str());
+    } else if (frame_len == 2 && this->read_buffer_[0] == '^') {
+      if (this->read_buffer_[1] == '1') {
+        ESP_LOGD(TAG, "command successful: %s", queued.c_str());
+      } else if (this->read_buffer_[1] == '0') {
+        ESP_LOGD(TAG, "command rejected by inverter: %s", queued.c_str());
       } else {
-
-        ESP_LOGD(TAG, "command response CRC failed");
-
+        ESP_LOGW(TAG, "unknown short command reply: %s", queued.c_str());
       }
-
-      this->command_queue_[this->command_queue_position_] = std::string("");
-      this->command_queue_position_ =
-          (this->command_queue_position_ + 1) % COMMAND_QUEUE_LENGTH;
-      this->state_ = STATE_IDLE;
-
+    } else if (frame_len >= 5 && this->read_buffer_[0] == '^' &&
+               this->read_buffer_[1] == 'D' &&
+               this->read_buffer_[2] >= '0' && this->read_buffer_[2] <= '9' &&
+               this->read_buffer_[3] >= '0' && this->read_buffer_[3] <= '9' &&
+               this->read_buffer_[4] >= '0' && this->read_buffer_[4] <= '9') {
+      // check_incoming_crc_ has removed the CRC/CR terminator. The PI18
+      // response payload starts after the five-byte ^Dnnn header.
+      const size_t data_len = frame_len - 5;
+      const std::string payload(reinterpret_cast<const char *>(this->read_buffer_ + 5), data_len);
+      this->handle_vii_read_reply_(queued, payload);
     } else {
-
-      ESP_LOGD(
-          TAG,
-          "response length for command %s not OK: with length %zu",
-          this->command_queue_[this->command_queue_position_].c_str(),
-          this->read_pos_
-      );
-
-      this->command_queue_[this->command_queue_position_] = std::string("");
-      this->command_queue_position_ =
-          (this->command_queue_position_ + 1) % COMMAND_QUEUE_LENGTH;
-      this->state_ = STATE_IDLE;
+      ESP_LOGW(TAG, "unexpected queued reply: %s (%u payload bytes)",
+               queued.c_str(), static_cast<unsigned>(frame_len));
     }
-  }
 
+    // Exactly one command is retired; the original poll state machine
+    // below this block is completely unchanged.
+    this->command_queue_[this->command_queue_position_].clear();
+    this->command_queue_position_ =
+        (this->command_queue_position_ + 1) % COMMAND_QUEUE_LENGTH;
+    this->state_ = STATE_IDLE;
+  }
   if (this->state_ == STATE_POLL_DECODED) {
     std::string mode;
     switch (this->used_polling_commands_[this->last_polling_command_].identifier) {
@@ -868,6 +853,43 @@ void Pipsolar::queue_command_(const char *command, uint8_t length) {
     }
   }
   ESP_LOGD(TAG, "Command queue full dropping command: %s", command);
+}
+
+void Pipsolar::handle_vii_read_reply_(const std::string &command,
+                                     const std::string &payload) {
+  if (payload.empty()) {
+    ESP_LOGW(TAG, "VII empty read payload: %s", command.c_str());
+    return;
+  }
+  if (command == "^P004T") {
+    // YYYYMMDDhhmmss; retain inverter local time without timezone guesses.
+    if (payload.size() != 14 ||
+        payload.find_first_not_of("0123456789") != std::string::npos) {
+      ESP_LOGW(TAG, "VII unexpected clock payload length: %u",
+               static_cast<unsigned>(payload.size()));
+      return;
+    }
+    const std::string formatted = payload.substr(0, 4) + "-" + payload.substr(4, 2) +
+                                  "-" + payload.substr(6, 2) + " " + payload.substr(8, 2) +
+                                  ":" + payload.substr(10, 2) + ":" + payload.substr(12, 2);
+    if (this->vii_diag_clock_ != nullptr) this->vii_diag_clock_->publish_state(formatted);
+  } else if (command == "^P005PI") {
+    if (this->vii_diag_protocol_ != nullptr) this->vii_diag_protocol_->publish_state(payload);
+  } else if (command == "^P006VFW") {
+    if (this->vii_diag_firmware_ != nullptr) this->vii_diag_firmware_->publish_state(payload);
+  } else if (command == "^P005ID") {
+    if (this->vii_diag_serial_ != nullptr) this->vii_diag_serial_->publish_state(payload);
+  } else if (command == "^P009MCHGCR") {
+    if (this->vii_diag_total_options_ != nullptr)
+      this->vii_diag_total_options_->publish_state(payload);
+  } else if (command == "^P010MUCHGCR") {
+    if (this->vii_diag_utility_options_ != nullptr)
+      this->vii_diag_utility_options_->publish_state(payload);
+  } else {
+    ESP_LOGD(TAG, "VII unhandled manual read query: %s", command.c_str());
+    return;
+  }
+  ESP_LOGI(TAG, "VII diagnostic updated: %s", command.c_str());
 }
 
 void Pipsolar::switch_command(const std::string &command) {

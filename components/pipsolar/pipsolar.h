@@ -215,6 +215,20 @@ class Pipsolar : public uart::UARTDevice, public PollingComponent {
   PIPSOLAR_SWITCH(fault_code_record_switch, P007FLAG)
   PIPSOLAR_SWITCH(power_saving_switch, P007FLAG)
 
+  // Optional PI18 read-only diagnostics. Does not add any polling commands.
+  void set_vii_diagnostic_sensors(text_sensor::TextSensor *clock,
+                                  text_sensor::TextSensor *protocol,
+                                  text_sensor::TextSensor *firmware,
+                                  text_sensor::TextSensor *serial,
+                                  text_sensor::TextSensor *total_options,
+                                  text_sensor::TextSensor *utility_options) {
+    this->vii_diag_clock_ = clock;
+    this->vii_diag_protocol_ = protocol;
+    this->vii_diag_firmware_ = firmware;
+    this->vii_diag_serial_ = serial;
+    this->vii_diag_total_options_ = total_options;
+    this->vii_diag_utility_options_ = utility_options;
+  }
   void switch_command(const std::string &command);
   void setup() override;
   void loop() override;
@@ -225,6 +239,15 @@ class Pipsolar : public uart::UARTDevice, public PollingComponent {
   static const size_t PIPSOLAR_READ_BUFFER_LENGTH = 150;  // maximum supported answer length
   static const size_t COMMAND_QUEUE_LENGTH = 10;
   static const size_t COMMAND_TIMEOUT = 5000;
+  // Manual diagnostics only; normal PI18 polling remains unchanged.
+  text_sensor::TextSensor *vii_diag_clock_{nullptr};
+  text_sensor::TextSensor *vii_diag_protocol_{nullptr};
+  text_sensor::TextSensor *vii_diag_firmware_{nullptr};
+  text_sensor::TextSensor *vii_diag_serial_{nullptr};
+  text_sensor::TextSensor *vii_diag_total_options_{nullptr};
+  text_sensor::TextSensor *vii_diag_utility_options_{nullptr};
+  void handle_vii_read_reply_(const std::string &command,
+                              const std::string &payload);
   uint32_t last_poll_ = 0;
   void add_polling_command_(const char *command, ENUMPollingCommand polling_command);
   void empty_uart_buffer_();
